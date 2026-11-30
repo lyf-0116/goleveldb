@@ -200,19 +200,20 @@ func (b *Batch) append(p *Batch) {
 }
 
 func (b *Batch) decode(data []byte, expectedLen int) error {
-	b.data = data
-	b.index = b.index[:0]
-	b.internalLen = 0
-	err := decodeBatch(data, func(i int, index batchIndex) error {
-		b.index = append(b.index, index)
-		b.internalLen += index.keyLen + index.valueLen + 8
-		return nil
-	})
+	indexes, err := decodeBatchIndexes(data, expectedLen)
 	if err != nil {
+		// Don't leave a partially decoded batch behind.
+		b.data = nil
+		b.index = b.index[:0]
+		b.internalLen = 0
 		return err
 	}
-	if expectedLen >= 0 && len(b.index) != expectedLen {
-		return newErrBatchCorrupted(fmt.Sprintf("invalid records length: %d vs %d", expectedLen, len(b.index)))
+
+	b.data = data
+	b.index = append(b.index[:0], indexes...)
+	b.internalLen = 0
+	for _, index := range indexes {
+		b.internalLen += index.keyLen + index.valueLen + 8
 	}
 	return nil
 }
@@ -286,7 +287,7 @@ func decodeBatch(data []byte, fn func(i int, index batchIndex) error) error {
 		// Key.
 		x, n := binary.Uvarint(data[o:])
 		o += n
-		if n <= 0 || o+int(x) > len(data) {
+		if n <= 0 || x > uint64(len(data)-o) {
 			return newErrBatchCorrupted("bad record: invalid key length")
 		}
 		index.keyPos = o
@@ -297,7 +298,7 @@ func decodeBatch(data []byte, fn func(i int, index batchIndex) error) error {
 		if index.keyType == keyTypeVal {
 			x, n = binary.Uvarint(data[o:])
 			o += n
-			if n <= 0 || o+int(x) > len(data) {
+			if n <= 0 || x > uint64(len(data)-o) {
 				return newErrBatchCorrupted("bad record: invalid value length")
 			}
 			index.valuePos = o
@@ -315,6 +316,24 @@ func decodeBatch(data []byte, fn func(i int, index batchIndex) error) error {
 	return nil
 }
 
+func decodeBatchIndexes(data []byte, expectedLen int) ([]batchIndex, error) {
+	var indexes []batchIndex
+	err := decodeBatch(data, func(i int, index batchIndex) error {
+		if expectedLen >= 0 && i >= expectedLen {
+			return newErrBatchCorrupted("invalid records length")
+		}
+		indexes = append(indexes, index)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if expectedLen >= 0 && len(indexes) != expectedLen {
+		return nil, newErrBatchCorrupted(fmt.Sprintf("invalid records length: %d vs %d", expectedLen, len(indexes)))
+	}
+	return indexes, nil
+}
+
 func decodeBatchToMem(data []byte, expectSeq uint64, mdb *memdb.DB) (seq uint64, batchLen int, err error) {
 	seq, batchLen, err = decodeBatchHeader(data)
 	if err != nil {
@@ -323,24 +342,33 @@ func decodeBatchToMem(data []byte, expectSeq uint64, mdb *memdb.DB) (seq uint64,
 	if seq < expectSeq {
 		return 0, 0, newErrBatchCorrupted("invalid sequence number")
 	}
+
 	data = data[batchHeaderLen:]
-	var ik []byte
-	var decodedLen int
-	err = decodeBatch(data, func(i int, index batchIndex) error {
-		if i >= batchLen {
-			return newErrBatchCorrupted("invalid records length")
-		}
-		ik = makeInternalKey(ik, index.k(data), seq+uint64(i), index.keyType)
-		if err := mdb.Put(ik, index.v(data)); err != nil {
-			return err
-		}
-		decodedLen++
-		return nil
-	})
-	if err == nil && decodedLen != batchLen {
-		err = newErrBatchCorrupted(fmt.Sprintf("invalid records length: %d vs %d", batchLen, decodedLen))
+
+	// Decode and validate the whole batch before touching the memdb. Otherwise
+	// a later corrupt record would leave the already decoded prefix applied
+	// while the batch is skipped.
+	indexes, err := decodeBatchIndexes(data, batchLen)
+	if err != nil {
+		return seq, batchLen, err
 	}
-	return
+
+	// A sequence number that doesn't fit an internal key would make
+	// makeInternalKey panic halfway through the batch, so reject it before
+	// applying any record.
+	if seq > keyMaxSeq || uint64(len(indexes)) > keyMaxSeq+1-seq {
+		return seq, batchLen, newErrBatchCorrupted("invalid sequence number")
+	}
+
+	var ik []byte
+	for i, index := range indexes {
+		recSeq := seq + uint64(i)
+		ik = makeInternalKey(ik, index.k(data), recSeq, index.keyType)
+		if err := mdb.Put(ik, index.v(data)); err != nil {
+			return seq, batchLen, err
+		}
+	}
+	return seq, batchLen, nil
 }
 
 func encodeBatchHeader(dst []byte, seq uint64, batchLen int) []byte {
@@ -356,11 +384,32 @@ func decodeBatchHeader(data []byte) (seq uint64, batchLen int, err error) {
 	}
 
 	seq = binary.LittleEndian.Uint64(data)
-	batchLen = int(binary.LittleEndian.Uint32(data[8:]))
-	if batchLen < 0 {
+	x := uint64(binary.LittleEndian.Uint32(data[8:]))
+	if x > uint64(^uint(0)>>1) {
 		return 0, 0, newErrBatchCorrupted("invalid records length")
 	}
+	batchLen = int(x)
 	return
+}
+
+// seqAfterCorruptBatch returns the sequence number to use after skipping a
+// corrupted batch. The batch header is not trusted, so the result never moves
+// backwards and never exceeds keyMaxSeq.
+func seqAfterCorruptBatch(current, batchSeq uint64, batchLen int) uint64 {
+	if current > keyMaxSeq {
+		current = keyMaxSeq
+	}
+	if batchLen < 0 || batchSeq > keyMaxSeq {
+		return current
+	}
+	next := uint64(batchLen)
+	if next > keyMaxSeq-batchSeq {
+		next = keyMaxSeq - batchSeq
+	}
+	if batchSeq+next > current {
+		return batchSeq + next
+	}
+	return current
 }
 
 func batchesLen(batches []*Batch) int {

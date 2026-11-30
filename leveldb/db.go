@@ -595,7 +595,11 @@ func (db *DB) recoverJournal() error {
 				if err != nil {
 					if !strict && errors.IsCorrupted(err) {
 						db.s.logf("journal error: %v (skipped)", err)
-						// We won't apply sequence number as it might be corrupted.
+						// Move past the skipped batch so later writes won't
+						// reuse its sequence numbers. The header may itself be
+						// corrupted, so this never moves backwards or past the
+						// maximum sequence.
+						db.seq = seqAfterCorruptBatch(db.seq, batchSeq, batchLen)
 						continue
 					}
 
@@ -735,7 +739,11 @@ func (db *DB) recoverJournalRO() error {
 				if err != nil {
 					if !strict && errors.IsCorrupted(err) {
 						db.s.logf("journal error: %v (skipped)", err)
-						// We won't apply sequence number as it might be corrupted.
+						// Move past the skipped batch so later writes won't
+						// reuse its sequence numbers. The header may itself be
+						// corrupted, so this never moves backwards or past the
+						// maximum sequence.
+						db.seq = seqAfterCorruptBatch(db.seq, batchSeq, batchLen)
 						continue
 					}
 
