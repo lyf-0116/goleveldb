@@ -356,6 +356,21 @@ func (s *session) getCompPtr(level int) internalKey {
 
 // Manifest related utils.
 
+// commitStatus describes how far a session commit got before an error.
+type commitStatus int
+
+const (
+	// commitNotPersisted means the session record was definitely not
+	// persisted, so table files created for it are safe to remove.
+	commitNotPersisted commitStatus = iota
+	// commitUnconfirmed means the session record may have been persisted,
+	// but its durability couldn't be confirmed. Referenced table files must
+	// be kept.
+	commitUnconfirmed
+	// commitPersisted means the session record was successfully persisted.
+	commitPersisted
+)
+
 // Fill given session record obj with current states; need external
 // synchronization.
 func (s *session) fillRecord(r *sessionRecord, snapshot bool) {
@@ -401,10 +416,11 @@ func (s *session) recordCommited(rec *sessionRecord) {
 }
 
 // Create a new manifest file; need external synchronization.
-func (s *session) newManifest(rec *sessionRecord, v *version) (err error) {
+func (s *session) newManifest(rec *sessionRecord, v *version) (status commitStatus, err error) {
 	fd := storage.FileDesc{Type: storage.TypeManifest, Num: s.allocFileNum()}
 	writer, err := s.stor.Create(fd)
 	if err != nil {
+		status = commitNotPersisted
 		return
 	}
 	jw := journal.NewWriter(writer)
@@ -436,56 +452,77 @@ func (s *session) newManifest(rec *sessionRecord, v *version) (err error) {
 			s.manifest = jw
 		} else {
 			writer.Close()
-			if rerr := s.stor.Remove(fd); err != nil {
-				err = fmt.Errorf("newManifest error: %v, cleanup error (%v)", err, rerr)
+			// If SetMeta failed, CURRENT may already point to the new
+			// manifest. In that case the file and its table references must
+			// be kept.
+			if status != commitUnconfirmed {
+				if rerr := s.stor.Remove(fd); err != nil {
+					err = fmt.Errorf("newManifest error: %v, cleanup error (%v)", err, rerr)
+				}
+				s.reuseFileNum(fd.Num)
 			}
-			s.reuseFileNum(fd.Num)
 		}
 	}()
 
 	w, err := jw.Next()
 	if err != nil {
+		status = commitNotPersisted
 		return
 	}
 	err = rec.encode(w)
 	if err != nil {
+		status = commitNotPersisted
 		return
 	}
 	err = jw.Flush()
 	if err != nil {
+		status = commitNotPersisted
 		return
 	}
 	if !s.o.GetNoSync() {
 		err = writer.Sync()
 		if err != nil {
+			status = commitNotPersisted
 			return
 		}
 	}
 	err = s.stor.SetMeta(fd)
+	if err != nil {
+		// SetMeta may have replaced CURRENT before failing.
+		status = commitUnconfirmed
+		return
+	}
+	status = commitPersisted
 	return
 }
 
 // Flush record to disk.
-func (s *session) flushManifest(rec *sessionRecord) (err error) {
+func (s *session) flushManifest(rec *sessionRecord) (status commitStatus, err error) {
 	s.fillRecord(rec, false)
 	w, err := s.manifest.Next()
 	if err != nil {
+		status = commitNotPersisted
 		return
 	}
 	err = rec.encode(w)
 	if err != nil {
+		status = commitNotPersisted
 		return
 	}
 	err = s.manifest.Flush()
 	if err != nil {
+		status = commitNotPersisted
 		return
 	}
 	if !s.o.GetNoSync() {
 		err = s.manifestWriter.Sync()
 		if err != nil {
+			// The record may have reached the manifest before Sync failed.
+			status = commitUnconfirmed
 			return
 		}
 	}
 	s.recordCommited(rec)
+	status = commitPersisted
 	return
 }

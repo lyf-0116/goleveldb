@@ -29,6 +29,10 @@ type Transaction struct {
 	rec       sessionRecord
 	stats     cStatStaging
 	closed    bool
+	finished  bool
+	discarded bool
+	lockHeld  bool
+	status    commitStatus
 }
 
 // Get gets the value for the given key. It returns ErrNotFound if the
@@ -181,13 +185,32 @@ func (tr *Transaction) Write(b *Batch, wo *opt.WriteOptions) error {
 
 func (tr *Transaction) setDone() {
 	tr.closed = true
-	tr.db.tr = nil
+	if tr.db.tr == tr {
+		tr.db.tr = nil
+	}
+}
+
+func (tr *Transaction) releaseLock() {
+	if tr.lockHeld {
+		tr.lockHeld = false
+		<-tr.db.writeLockC
+	}
+}
+
+func (tr *Transaction) finish() {
+	if tr.finished {
+		return
+	}
+	tr.finished = true
+	tr.setDone()
 	tr.mem.decref()
-	<-tr.db.writeLockC
+	tr.releaseLock()
 }
 
 // Commit commits the transaction. If error is not nil, then the transaction is
-// not committed, it can then either be retried or discarded.
+// closed and the write lock has been released. The transaction tables are only
+// removed when it is safe to do so; calling Discard after a failed commit is
+// still safe.
 //
 // Other methods should not be called after transaction has been committed.
 func (tr *Transaction) Commit() error {
@@ -201,8 +224,8 @@ func (tr *Transaction) Commit() error {
 		return errTransactionDone
 	}
 	if err := tr.flush(); err != nil {
-		// Return error, lets user decide either to retry or discard
-		// transaction.
+		tr.status = commitNotPersisted
+		tr.finish()
 		return err
 	}
 	if len(tr.tables) != 0 {
@@ -210,16 +233,26 @@ func (tr *Transaction) Commit() error {
 		tr.rec.setSeqNum(tr.seq)
 		tr.db.compCommitLk.Lock()
 		tr.stats.startTimer()
-		var cerr error
+		var (
+			status commitStatus
+			cerr   error
+		)
 		for retry := 0; retry < 3; retry++ {
-			cerr = tr.db.s.commit(&tr.rec, false)
+			status, cerr = tr.db.s.commitWithStatus(&tr.rec, false)
 			if cerr != nil {
 				tr.db.logf("transaction@commit error R·%d %q", retry, cerr)
+				// Only definitely-unpersisted records may be retried. An
+				// unconfirmed commit could already be in the manifest.
+				if status != commitNotPersisted {
+					break
+				}
 				select {
 				case <-time.After(time.Second):
 				case <-tr.db.closeC:
 					tr.db.logf("transaction@commit exiting")
 					tr.db.compCommitLk.Unlock()
+					tr.status = status
+					tr.finish()
 					return cerr
 				}
 			} else {
@@ -230,8 +263,14 @@ func (tr *Transaction) Commit() error {
 		}
 		tr.stats.stopTimer()
 		if cerr != nil {
-			// Return error, lets user decide either to retry or discard
-			// transaction.
+			tr.db.compCommitLk.Unlock()
+			tr.status = status
+			if status == commitUnconfirmed {
+				// The manifest may reference the transaction tables after
+				// restart. Further writes can no longer be made safely.
+				tr.db.setError(cerr)
+			}
+			tr.finish()
 			return cerr
 		}
 
@@ -246,8 +285,8 @@ func (tr *Transaction) Commit() error {
 		// Ignore error, returns error only if transaction can't be committed.
 		_ = tr.db.waitCompaction()
 	}
-	// Only mark as done if transaction committed successfully.
-	tr.setDone()
+	tr.status = commitPersisted
+	tr.finish()
 	return nil
 }
 
@@ -260,17 +299,21 @@ func (tr *Transaction) discard() {
 	}
 }
 
-// Discard discards the transaction.
-// This method is noop if transaction is already closed (either committed or
-// discarded)
+// Discard discards the transaction. It is safe to call after a failed Commit;
+// table files are retained if the manifest record may have been persisted.
 //
 // Other methods should not be called after transaction has been discarded.
 func (tr *Transaction) Discard() {
 	tr.lk.Lock()
-	if !tr.closed {
-		tr.discard()
-		tr.setDone()
+	if !tr.discarded {
+		// Table files must be kept when the manifest record may have been
+		// persisted or the transaction was committed.
+		if tr.status != commitUnconfirmed && tr.status != commitPersisted {
+			tr.discard()
+		}
+		tr.discarded = true
 	}
+	tr.finish()
 	tr.lk.Unlock()
 }
 
@@ -295,7 +338,7 @@ func (db *DB) waitCompaction() error {
 // the transaction.
 // Closing the DB will discard open transaction.
 func (db *DB) OpenTransaction() (*Transaction, error) {
-	if err := db.ok(); err != nil {
+	if err := db.writeOk(); err != nil {
 		return nil, err
 	}
 
@@ -308,6 +351,11 @@ func (db *DB) OpenTransaction() (*Transaction, error) {
 		return nil, ErrClosed
 	}
 
+	if err := db.writeOk(); err != nil {
+		<-db.writeLockC
+		return nil, err
+	}
+
 	if db.tr != nil {
 		panic("leveldb: has open transaction")
 	}
@@ -315,19 +363,22 @@ func (db *DB) OpenTransaction() (*Transaction, error) {
 	// Flush current memdb.
 	if db.mem != nil && db.mem.Len() != 0 {
 		if _, err := db.rotateMem(0, true); err != nil {
+			<-db.writeLockC
 			return nil, err
 		}
 	}
 
 	// Wait compaction when certain threshold reached.
 	if err := db.waitCompaction(); err != nil {
+		<-db.writeLockC
 		return nil, err
 	}
 
 	tr := &Transaction{
-		db:  db,
-		seq: db.seq,
-		mem: db.mpoolGet(0),
+		db:       db,
+		seq:      db.seq,
+		mem:      db.mpoolGet(0),
+		lockHeld: true,
 	}
 	tr.mem.incref()
 	db.tr = tr

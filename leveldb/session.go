@@ -122,7 +122,8 @@ func (s *session) release() {
 // Create a new database session; need external synchronization.
 func (s *session) create() error {
 	// create manifest
-	return s.newManifest(nil, nil)
+	_, err := s.newManifest(nil, nil)
+	return err
 }
 
 // Recover a database session; need external synchronization.
@@ -207,8 +208,9 @@ func (s *session) recover() (err error) {
 	return nil
 }
 
-// Commit session; need external synchronization.
-func (s *session) commit(r *sessionRecord, trivial bool) (err error) {
+// Commit session; need external synchronization. It reports how far the
+// commit got even when it returns an error.
+func (s *session) commitWithStatus(r *sessionRecord, trivial bool) (status commitStatus, err error) {
 	v := s.version()
 	defer v.release()
 
@@ -225,12 +227,12 @@ func (s *session) commit(r *sessionRecord, trivial bool) (err error) {
 
 	if s.manifest == nil {
 		// manifest journal writer not yet created, create one
-		err = s.newManifest(r, nv)
+		status, err = s.newManifest(r, nv)
 	} else if s.manifest.Size() >= s.o.GetMaxManifestFileSize() {
 		// pass nil sessionRecord to avoid over-reference table file
-		err = s.newManifest(nil, nv)
+		status, err = s.newManifest(nil, nv)
 	} else {
-		err = s.flushManifest(r)
+		status, err = s.flushManifest(r)
 	}
 
 	// finally, apply new version if no error rise
@@ -239,4 +241,10 @@ func (s *session) commit(r *sessionRecord, trivial bool) (err error) {
 	}
 
 	return
+}
+
+// Commit session; need external synchronization.
+func (s *session) commit(r *sessionRecord, trivial bool) error {
+	_, err := s.commitWithStatus(r, trivial)
+	return err
 }

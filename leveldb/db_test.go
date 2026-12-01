@@ -1518,6 +1518,40 @@ func TestDB_ManifestWriteError(t *testing.T) {
 	}
 }
 
+func TestDB_LargeBatchTransactionManifestError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode testutil.StorageMode
+	}{
+		{"write", testutil.ModeWrite},
+		{"sync", testutil.ModeSync},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newDbHarnessWopt(t, &opt.Options{WriteBuffer: 16 * opt.KiB})
+			defer h.close()
+
+			h.put("foo", "bar")
+			h.compactMem()
+
+			b := new(Batch)
+			for i := 0; i < 2000; i++ {
+				b.Put([]byte(fmt.Sprintf("key%06d", i)), bytes.Repeat([]byte("v"), 64))
+			}
+
+			h.stor.EmulateError(tc.mode, storage.TypeManifest, errors.New("manifest error"))
+			if err := h.db.Write(b, nil); err == nil {
+				t.Fatal("Write: expect error")
+			}
+			h.stor.EmulateError(tc.mode, storage.TypeManifest, nil)
+
+			// The failed transaction must not leave the write lock held or
+			// db.tr pointing at a closed transaction.
+			h.reopenDB()
+			h.getVal("foo", "bar")
+		})
+	}
+}
+
 func assertErr(t *testing.T, err error, wanterr bool) {
 	if err != nil {
 		if wanterr {

@@ -234,3 +234,24 @@ func (db *DB) ok() error {
 	}
 	return nil
 }
+
+// writeOk checks whether writes are allowed.
+func (db *DB) writeOk() error {
+	if err := db.ok(); err != nil {
+		return err
+	}
+	if v := db.err.Load(); v != nil {
+		return v.(error)
+	}
+	return nil
+}
+
+// setError records a persistent error. The first error wins.
+func (db *DB) setError(err error) {
+	if err == nil {
+		return
+	}
+	db.errOnce.Do(func() {
+		db.err.Store(err)
+	})
+}

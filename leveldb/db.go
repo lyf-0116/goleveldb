@@ -89,6 +89,10 @@ type DB struct {
 	closeC chan struct{}
 	closed uint32
 	closer io.Closer
+
+	// Persistent error after an ambiguous commit.
+	errOnce sync.Once
+	err     atomic.Value
 }
 
 func openDB(s *session) (*DB, error) {
