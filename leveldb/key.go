@@ -36,6 +36,8 @@ func (kt keyType) String() string {
 		return "d"
 	case keyTypeVal:
 		return "v"
+	case keyTypeRangeDel:
+		return "rd"
 	}
 	return fmt.Sprintf("<invalid:%#x>", uint(kt))
 }
@@ -43,8 +45,9 @@ func (kt keyType) String() string {
 // Value types encoded as the last component of internal keys.
 // Don't modify; this value are saved to disk.
 const (
-	keyTypeDel = keyType(0)
-	keyTypeVal = keyType(1)
+	keyTypeDel      = keyType(0)
+	keyTypeVal      = keyType(1)
+	keyTypeRangeDel = keyType(2)
 )
 
 // keyTypeSeek defines the keyType that should be passed when constructing an

@@ -62,6 +62,15 @@ func (db *DB) setSeq(seq uint64) {
 	atomic.StoreUint64(&db.seq, seq)
 }
 
+func (db *DB) bumpSeqForRangeDels() {
+	v := db.s.version()
+	seq := v.rangeDels.maxSeqOverall()
+	v.release()
+	if seq > db.getSeq() {
+		db.setSeq(seq)
+	}
+}
+
 func (db *DB) sampleSeek(ikey internalKey) {
 	v := db.s.version()
 	if v.sampleSeek(ikey) {

@@ -32,6 +32,7 @@ const (
 	recAddTable    = 7
 	// 8 was used for large value refs
 	recPrevJournalNum = 9
+	recRangeDel       = 10
 )
 
 type cpRecord struct {
@@ -62,6 +63,7 @@ type sessionRecord struct {
 	compPtrs       []cpRecord
 	addedTables    []atRecord
 	deletedTables  []dtRecord
+	rangeDels      rangeDels
 
 	scratch [binary.MaxVarintLen64]byte
 	err     error
@@ -130,6 +132,16 @@ func (p *sessionRecord) resetDeletedTables() {
 	p.deletedTables = p.deletedTables[:0]
 }
 
+func (p *sessionRecord) addRangeDel(start, end []byte, seq uint64) {
+	p.hasRec |= 1 << recRangeDel
+	p.rangeDels = append(p.rangeDels, makeRangeDel(start, end, seq))
+}
+
+func (p *sessionRecord) resetRangeDels() {
+	p.hasRec &= ^(1 << recRangeDel)
+	p.rangeDels = p.rangeDels[:0]
+}
+
 func (p *sessionRecord) putUvarint(w io.Writer, x uint64) {
 	if p.err != nil {
 		return
@@ -191,6 +203,12 @@ func (p *sessionRecord) encode(w io.Writer) error {
 		p.putVarint(w, r.size)
 		p.putBytes(w, r.imin)
 		p.putBytes(w, r.imax)
+	}
+	for _, r := range p.rangeDels {
+		p.putUvarint(w, recRangeDel)
+		p.putBytes(w, r.start)
+		p.putBytes(w, r.end)
+		p.putUvarint(w, r.seq)
 	}
 	return p.err
 }
@@ -315,6 +333,13 @@ func (p *sessionRecord) decode(r io.Reader) error {
 			num := p.readVarint("del-table.num", br)
 			if p.err == nil {
 				p.delTable(level, num)
+			}
+		case recRangeDel:
+			start := p.readBytes("range-del.start", br)
+			end := p.readBytes("range-del.end", br)
+			seq := p.readUvarint("range-del.seq", br)
+			if p.err == nil {
+				p.addRangeDel(start, end, seq)
 			}
 		}
 	}

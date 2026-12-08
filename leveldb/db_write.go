@@ -233,6 +233,29 @@ func (db *DB) writeLocked(batch, ourBatch *Batch, merge, sync bool) error {
 		return err
 	}
 
+	// Persist range deletions before they become visible. The journal replay
+	// also carries them, which keeps sequence assignment consistent with the
+	// point records in the same batch.
+	var rangeRec *sessionRecord
+	rseq := seq
+	for _, batch := range batches {
+		if rds := batch.rangeDels(rseq); len(rds) > 0 {
+			if rangeRec == nil {
+				rangeRec = &sessionRecord{}
+			}
+			for _, rd := range rds {
+				rangeRec.addRangeDel(rd.start, rd.end, rd.seq)
+			}
+		}
+		rseq += uint64(batch.Len())
+	}
+	if rangeRec != nil {
+		if err := db.commitRangeDels(rangeRec); err != nil {
+			db.unlockWrite(overflow, merged, err)
+			return err
+		}
+	}
+
 	// Put batches.
 	for _, batch := range batches {
 		if err := batch.putMem(seq, mdb.DB); err != nil {
@@ -254,6 +277,12 @@ func (db *DB) writeLocked(batch, ourBatch *Batch, merge, sync bool) error {
 
 	db.unlockWrite(overflow, merged, nil)
 	return nil
+}
+
+func (db *DB) commitRangeDels(rec *sessionRecord) error {
+	db.compCommitLk.Lock()
+	defer db.compCommitLk.Unlock()
+	return db.s.commit(rec, true)
 }
 
 // Write apply the given batch to the DB. The batch records will be applied
@@ -382,6 +411,55 @@ func (db *DB) Put(key, value []byte, wo *opt.WriteOptions) error {
 // not before.
 func (db *DB) Delete(key []byte, wo *opt.WriteOptions) error {
 	return db.putRec(keyTypeDel, key, nil, wo)
+}
+
+// DeleteRange deletes all keys in the half-open range [start, limit).
+// The deletion is applied atomically, takes effect immediately for reads, and
+// is persisted before DeleteRange returns. Writes made after the deletion in
+// the same range remain visible.
+//
+// A nil start or limit is treated as an invalid range and is a no-op.
+func (db *DB) DeleteRange(start, limit []byte, wo ...*opt.WriteOptions) error {
+	if err := db.ok(); err != nil {
+		return err
+	}
+	if start == nil || limit == nil || db.s.icmp.uCompare(start, limit) >= 0 {
+		return nil
+	}
+
+	batch := db.batchPool.Get().(*Batch)
+	batch.Reset()
+	batch.DeleteRange(start, limit)
+	var opts *opt.WriteOptions
+	if len(wo) > 0 {
+		opts = wo[0]
+	}
+	err := db.Write(batch, opts)
+	db.batchPool.Put(batch)
+	if err == nil {
+		db.triggerRangeCompaction(start, limit)
+	}
+	return err
+}
+
+// RangeDelete is an alias for DeleteRange.
+func (db *DB) RangeDelete(start, limit []byte, wo ...*opt.WriteOptions) error {
+	return db.DeleteRange(start, limit, wo...)
+}
+
+// DeletePrefix deletes all keys with the given prefix.
+func (db *DB) DeletePrefix(prefix []byte, wo ...*opt.WriteOptions) error {
+	r := util.BytesPrefix(prefix)
+	return db.DeleteRange(r.Start, r.Limit, wo...)
+}
+
+func (db *DB) triggerRangeCompaction(start, limit []byte) {
+	if db.isClosed() {
+		return
+	}
+	go func() {
+		_ = db.compTriggerRange(db.tcompCmdC, -1, start, limit)
+	}()
 }
 
 func isMemOverlaps(icmp *iComparer, mem *memdb.DB, min, max []byte) bool {

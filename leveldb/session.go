@@ -185,6 +185,7 @@ func (s *session) recover() (err error) {
 		rec.resetCompPtrs()
 		rec.resetAddedTables()
 		rec.resetDeletedTables()
+		rec.resetRangeDels()
 	}
 
 	switch {

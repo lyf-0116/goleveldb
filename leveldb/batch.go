@@ -14,6 +14,7 @@ import (
 	"github.com/syndtr/goleveldb/leveldb/errors"
 	"github.com/syndtr/goleveldb/leveldb/memdb"
 	"github.com/syndtr/goleveldb/leveldb/storage"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 // ErrBatchCorrupted records reason of batch corruption. This error will be
@@ -92,7 +93,7 @@ func (b *Batch) grow(n int) {
 
 func (b *Batch) appendRec(kt keyType, key, value []byte) {
 	n := 1 + binary.MaxVarintLen32 + len(key)
-	if kt == keyTypeVal {
+	if kt != keyTypeDel {
 		n += binary.MaxVarintLen32 + len(value)
 	}
 	b.grow(n)
@@ -105,7 +106,7 @@ func (b *Batch) appendRec(kt keyType, key, value []byte) {
 	index.keyPos = o
 	index.keyLen = len(key)
 	o += copy(data[o:], key)
-	if kt == keyTypeVal {
+	if kt != keyTypeDel {
 		o += binary.PutUvarint(data[o:], uint64(len(value)))
 		index.valuePos = o
 		index.valueLen = len(value)
@@ -128,6 +129,26 @@ func (b *Batch) Put(key, value []byte) {
 // not before.
 func (b *Batch) Delete(key []byte) {
 	b.appendRec(keyTypeDel, key, nil)
+}
+
+// DeleteRange appends a range deletion operation covering the half-open
+// interval [start, limit) to the batch.
+// It is safe to modify the contents of the arguments after DeleteRange returns
+// but not before.
+func (b *Batch) DeleteRange(start, limit []byte) {
+	b.appendRec(keyTypeRangeDel, start, limit)
+}
+
+// RangeDelete is an alias for DeleteRange.
+func (b *Batch) RangeDelete(start, limit []byte) {
+	b.DeleteRange(start, limit)
+}
+
+// DeletePrefix appends a range deletion operation covering all keys with the
+// given prefix to the batch. It uses the standard byte prefix convention.
+func (b *Batch) DeletePrefix(prefix []byte) {
+	r := util.BytesPrefix(prefix)
+	b.DeleteRange(r.Start, r.Limit)
 }
 
 // Dump dumps batch contents. The returned slice can be loaded into the
@@ -154,9 +175,25 @@ func (b *Batch) Replay(r BatchReplay) error {
 			r.Put(index.k(b.data), index.v(b.data))
 		case keyTypeDel:
 			r.Delete(index.k(b.data))
+		case keyTypeRangeDel:
+			if rr, ok := r.(interface {
+				DeleteRange(start, limit []byte)
+			}); ok {
+				rr.DeleteRange(index.k(b.data), index.v(b.data))
+			}
 		}
 	}
 	return nil
+}
+
+func (b *Batch) rangeDels(baseSeq uint64) []rangeDel {
+	var rds []rangeDel
+	for i, index := range b.index {
+		if index.keyType == keyTypeRangeDel {
+			rds = append(rds, makeRangeDel(index.k(b.data), index.v(b.data), baseSeq+uint64(i)))
+		}
+	}
+	return rds
 }
 
 // Len returns number of records in the batch.
@@ -220,6 +257,9 @@ func (b *Batch) decode(data []byte, expectedLen int) error {
 func (b *Batch) putMem(seq uint64, mdb *memdb.DB) error {
 	var ik []byte
 	for i, index := range b.index {
+		if index.keyType == keyTypeRangeDel {
+			continue
+		}
 		ik = makeInternalKey(ik, index.k(b.data), seq+uint64(i), index.keyType)
 		if err := mdb.Put(ik, index.v(b.data)); err != nil {
 			return err
@@ -278,7 +318,7 @@ func decodeBatch(data []byte, fn func(i int, index batchIndex) error) error {
 	for i, o := 0, 0; o < len(data); i++ {
 		// Key type.
 		index.keyType = keyType(data[o])
-		if index.keyType > keyTypeVal {
+		if index.keyType > keyTypeRangeDel {
 			return newErrBatchCorrupted(fmt.Sprintf("bad record: invalid type %#x", uint(index.keyType)))
 		}
 		o++
@@ -294,7 +334,7 @@ func decodeBatch(data []byte, fn func(i int, index batchIndex) error) error {
 		o += index.keyLen
 
 		// Value.
-		if index.keyType == keyTypeVal {
+		if index.keyType != keyTypeDel {
 			x, n = binary.Uvarint(data[o:])
 			o += n
 			if n <= 0 || o+int(x) > len(data) {
@@ -315,13 +355,13 @@ func decodeBatch(data []byte, fn func(i int, index batchIndex) error) error {
 	return nil
 }
 
-func decodeBatchToMem(data []byte, expectSeq uint64, mdb *memdb.DB) (seq uint64, batchLen int, err error) {
+func decodeBatchToMem(data []byte, expectSeq uint64, mdb *memdb.DB) (seq uint64, batchLen int, rds []rangeDel, err error) {
 	seq, batchLen, err = decodeBatchHeader(data)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	if seq < expectSeq {
-		return 0, 0, newErrBatchCorrupted("invalid sequence number")
+		return 0, 0, nil, newErrBatchCorrupted("invalid sequence number")
 	}
 	data = data[batchHeaderLen:]
 	var ik []byte
@@ -330,9 +370,13 @@ func decodeBatchToMem(data []byte, expectSeq uint64, mdb *memdb.DB) (seq uint64,
 		if i >= batchLen {
 			return newErrBatchCorrupted("invalid records length")
 		}
-		ik = makeInternalKey(ik, index.k(data), seq+uint64(i), index.keyType)
-		if err := mdb.Put(ik, index.v(data)); err != nil {
-			return err
+		if index.keyType == keyTypeRangeDel {
+			rds = append(rds, makeRangeDel(index.k(data), index.v(data), seq+uint64(i)))
+		} else {
+			ik = makeInternalKey(ik, index.k(data), seq+uint64(i), index.keyType)
+			if err := mdb.Put(ik, index.v(data)); err != nil {
+				return err
+			}
 		}
 		decodedLen++
 		return nil

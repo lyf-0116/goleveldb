@@ -357,12 +357,13 @@ type tableCompactionBuilder struct {
 	rec   *sessionRecord
 	stat1 *cStatStaging
 
-	snapHasLastUkey bool
-	snapLastUkey    []byte
-	snapLastSeq     uint64
-	snapIter        int
-	snapKerrCnt     int
-	snapDropCnt     int
+	snapHasLastUkey  bool
+	snapLastUkey     []byte
+	snapLastSeq      uint64
+	snapRangeDropSeq uint64
+	snapIter         int
+	snapKerrCnt      int
+	snapDropCnt      int
 
 	kerrCnt int
 	dropCnt int
@@ -431,6 +432,7 @@ func (b *tableCompactionBuilder) run(cnt *compactionTransactCounter) (err error)
 	hasLastUkey := b.snapHasLastUkey // The key might has zero length, so this is necessary.
 	lastUkey := append([]byte(nil), b.snapLastUkey...)
 	lastSeq := b.snapLastSeq
+	rangeDropSeq := b.snapRangeDropSeq
 	b.kerrCnt = b.snapKerrCnt
 	b.dropCnt = b.snapDropCnt
 	// Restore compaction state.
@@ -486,6 +488,7 @@ func (b *tableCompactionBuilder) run(cnt *compactionTransactCounter) (err error)
 					b.snapHasLastUkey = hasLastUkey
 					b.snapLastUkey = append(b.snapLastUkey[:0], lastUkey...)
 					b.snapLastSeq = lastSeq
+					b.snapRangeDropSeq = rangeDropSeq
 					b.snapIter = i
 					b.snapKerrCnt = b.kerrCnt
 					b.snapDropCnt = b.dropCnt
@@ -494,9 +497,16 @@ func (b *tableCompactionBuilder) run(cnt *compactionTransactCounter) (err error)
 				hasLastUkey = true
 				lastUkey = append(lastUkey[:0], ukey...)
 				lastSeq = keyMaxSeq
+				rangeDropSeq = b.c.v.rangeDels.maxSeq(b.s.icmp, ukey, b.minSeq)
 			}
 
 			switch {
+			case seq <= rangeDropSeq:
+				// Covered by a range deletion visible to the oldest
+				// snapshot. All older versions of this key are covered too.
+				lastSeq = seq
+				b.dropCnt++
+				continue
 			case lastSeq <= b.minSeq:
 				// Dropped because newer entry for same user key exist
 				fallthrough // (A)
@@ -644,6 +654,25 @@ func (db *DB) tableRangeCompaction(level int, umin, umax []byte) error {
 
 			if !compacted {
 				break
+			}
+		}
+
+		// A range deletion may only cover data in the deepest overlapping
+		// level. Compact that level as well so the deleted data is actually
+		// reclaimed instead of remaining in the bottom-most table forever.
+		v := db.s.version()
+		m := -1
+		hasRangeDel := v.rangeDels.overlaps(db.s.icmp, umin, umax)
+		for i := len(v.levels) - 1; i >= 0; i-- {
+			if v.levels[i].overlaps(db.s.icmp, umin, umax, false) {
+				m = i
+				break
+			}
+		}
+		v.release()
+		if hasRangeDel && m >= 0 {
+			if c := db.s.getCompactionRange(m, umin, umax, true); c != nil {
+				db.tableCompaction(c, true)
 			}
 		}
 	}

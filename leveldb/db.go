@@ -507,6 +507,7 @@ func (db *DB) recoverJournal() error {
 		ofd storage.FileDesc // Obsolete file.
 		rec = &sessionRecord{}
 	)
+	var recoveredRangeDels rangeDels
 
 	// Recover journals.
 	if len(fds) > 0 {
@@ -591,7 +592,8 @@ func (db *DB) recoverJournal() error {
 					fr.Close()
 					return errors.SetFd(err, fd)
 				}
-				batchSeq, batchLen, err = decodeBatchToMem(buf.Bytes(), db.seq, mdb)
+				var rds rangeDels
+				batchSeq, batchLen, rds, err = decodeBatchToMem(buf.Bytes(), db.seq, mdb)
 				if err != nil {
 					if !strict && errors.IsCorrupted(err) {
 						db.s.logf("journal error: %v (skipped)", err)
@@ -602,6 +604,7 @@ func (db *DB) recoverJournal() error {
 					fr.Close()
 					return errors.SetFd(err, fd)
 				}
+				recoveredRangeDels = append(recoveredRangeDels, rds...)
 
 				// Save sequence number.
 				db.seq = batchSeq + uint64(batchLen)
@@ -628,6 +631,11 @@ func (db *DB) recoverJournal() error {
 			}
 		}
 	}
+
+	for _, rd := range recoveredRangeDels {
+		rec.addRangeDel(rd.start, rd.end, rd.seq)
+	}
+	db.bumpSeqForRangeDels()
 
 	// Create a new journal.
 	if _, err := db.newMem(0); err != nil {
@@ -686,10 +694,11 @@ func (db *DB) recoverJournalRO() error {
 		db.logf("journal@recovery RO·Mode F·%d", len(fds))
 
 		var (
-			jr       *journal.Reader
-			buf      = &util.Buffer{}
-			batchSeq uint64
-			batchLen int
+			jr                 *journal.Reader
+			buf                = &util.Buffer{}
+			batchSeq           uint64
+			batchLen           int
+			recoveredRangeDels rangeDels
 		)
 
 		for _, fd := range fds {
@@ -731,7 +740,8 @@ func (db *DB) recoverJournalRO() error {
 					fr.Close()
 					return errors.SetFd(err, fd)
 				}
-				batchSeq, batchLen, err = decodeBatchToMem(buf.Bytes(), db.seq, mdb)
+				var rds rangeDels
+				batchSeq, batchLen, rds, err = decodeBatchToMem(buf.Bytes(), db.seq, mdb)
 				if err != nil {
 					if !strict && errors.IsCorrupted(err) {
 						db.s.logf("journal error: %v (skipped)", err)
@@ -742,6 +752,7 @@ func (db *DB) recoverJournalRO() error {
 					fr.Close()
 					return errors.SetFd(err, fd)
 				}
+				recoveredRangeDels = append(recoveredRangeDels, rds...)
 
 				// Save sequence number.
 				db.seq = batchSeq + uint64(batchLen)
@@ -749,7 +760,15 @@ func (db *DB) recoverJournalRO() error {
 
 			fr.Close()
 		}
+		if len(recoveredRangeDels) > 0 {
+			rec := &sessionRecord{rangeDels: recoveredRangeDels}
+			staging := db.s.stVersion.newStaging()
+			staging.commit(rec)
+			db.s.setVersion(nil, staging.finish(false))
+		}
 	}
+
+	db.bumpSeqForRangeDels()
 
 	// Set memDB.
 	db.mem = &memDB{db: db, DB: mdb, ref: 1}
@@ -757,32 +776,38 @@ func (db *DB) recoverJournalRO() error {
 	return nil
 }
 
-func memGet(mdb *memdb.DB, ikey internalKey, icmp *iComparer) (ok bool, mv []byte, err error) {
+func memGet(mdb *memdb.DB, ikey internalKey, icmp *iComparer) (ok bool, mv []byte, mseq uint64, err error) {
 	mk, mv, err := mdb.Find(ikey)
 	if err == nil {
-		ukey, _, kt, kerr := parseInternalKey(mk)
+		ukey, seq, kt, kerr := parseInternalKey(mk)
 		if kerr != nil {
 			// Shouldn't have had happen.
 			panic(kerr)
 		}
 		if icmp.uCompare(ukey, ikey.ukey()) == 0 {
 			if kt == keyTypeDel {
-				return true, nil, ErrNotFound
+				return true, nil, seq, ErrNotFound
 			}
-			return true, mv, nil
+			return true, mv, seq, nil
 
 		}
 	} else if err != ErrNotFound {
-		return true, nil, err
+		return true, nil, 0, err
 	}
 	return
 }
 
 func (db *DB) get(auxm *memdb.DB, auxt tFiles, key []byte, seq uint64, ro *opt.ReadOptions) (value []byte, err error) {
 	ikey := makeInternalKey(nil, key, seq, keyTypeSeek)
+	v := db.s.version()
+	defer v.release()
+	rangeDelSeq := v.rangeDelSeq(key, seq)
 
 	if auxm != nil {
-		if ok, mv, me := memGet(auxm, ikey, db.s.icmp); ok {
+		if ok, mv, mseq, me := memGet(auxm, ikey, db.s.icmp); ok {
+			if rangeDelSeq > mseq {
+				return nil, ErrNotFound
+			}
 			return append([]byte(nil), mv...), me
 		}
 	}
@@ -794,14 +819,15 @@ func (db *DB) get(auxm *memdb.DB, auxt tFiles, key []byte, seq uint64, ro *opt.R
 		}
 		defer m.decref()
 
-		if ok, mv, me := memGet(m.DB, ikey, db.s.icmp); ok {
+		if ok, mv, mseq, me := memGet(m.DB, ikey, db.s.icmp); ok {
+			if rangeDelSeq > mseq {
+				return nil, ErrNotFound
+			}
 			return append([]byte(nil), mv...), me
 		}
 	}
 
-	v := db.s.version()
 	value, cSched, err := v.get(auxt, ikey, ro, false)
-	v.release()
 	if cSched {
 		// Trigger table compaction.
 		db.compTrigger(db.tcompCmdC)
@@ -818,9 +844,15 @@ func nilIfNotFound(err error) error {
 
 func (db *DB) has(auxm *memdb.DB, auxt tFiles, key []byte, seq uint64, ro *opt.ReadOptions) (ret bool, err error) {
 	ikey := makeInternalKey(nil, key, seq, keyTypeSeek)
+	v := db.s.version()
+	defer v.release()
+	rangeDelSeq := v.rangeDelSeq(key, seq)
 
 	if auxm != nil {
-		if ok, _, me := memGet(auxm, ikey, db.s.icmp); ok {
+		if ok, _, mseq, me := memGet(auxm, ikey, db.s.icmp); ok {
+			if rangeDelSeq > mseq {
+				return false, nil
+			}
 			return me == nil, nilIfNotFound(me)
 		}
 	}
@@ -832,14 +864,15 @@ func (db *DB) has(auxm *memdb.DB, auxt tFiles, key []byte, seq uint64, ro *opt.R
 		}
 		defer m.decref()
 
-		if ok, _, me := memGet(m.DB, ikey, db.s.icmp); ok {
+		if ok, _, mseq, me := memGet(m.DB, ikey, db.s.icmp); ok {
+			if rangeDelSeq > mseq {
+				return false, nil
+			}
 			return me == nil, nilIfNotFound(me)
 		}
 	}
 
-	v := db.s.version()
 	_, cSched, err := v.get(auxt, ikey, ro, true)
-	v.release()
 	if cSched {
 		// Trigger table compaction.
 		db.compTrigger(db.tcompCmdC)
@@ -931,6 +964,7 @@ func (db *DB) GetSnapshot() (*Snapshot, error) {
 // GetProperty returns value of the given property name.
 //
 // Property names:
+//
 //	leveldb.num-files-at-level{n}
 //		Returns the number of files at level 'n'.
 //	leveldb.stats

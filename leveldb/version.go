@@ -28,6 +28,10 @@ type version struct {
 
 	levels []tFiles
 
+	// Range deletions visible in this version. The slice is immutable once
+	// the version is published.
+	rangeDels rangeDels
+
 	// Level that should be compacted next and its compaction score.
 	// Score < 1 means compaction is not strictly needed. These fields
 	// are initialized by computeCompaction()
@@ -150,14 +154,15 @@ func (v *version) get(aux tFiles, ikey internalKey, ro *opt.ReadOptions, noValue
 		tset  *tSet
 		tseek bool
 
-		// Level-0.
-		zfound bool
-		zseq   uint64
-		zkt    keyType
-		zval   []byte
+		found    bool
+		foundSeq uint64
+		foundKT  keyType
+		foundVal []byte
 	)
 
 	err = ErrNotFound
+	readSeq, _ := ikey.parseNum()
+	rangeDelSeq := v.rangeDels.maxSeq(v.s.icmp, ukey, readSeq)
 
 	// Since entries never hop across level, finding key/value
 	// in smaller level make later levels irrelevant.
@@ -191,23 +196,20 @@ func (v *version) get(aux tFiles, ikey internalKey, ro *opt.ReadOptions, noValue
 
 		if fukey, fseq, fkt, fkerr := parseInternalKey(fikey); fkerr == nil {
 			if v.s.icmp.uCompare(ukey, fukey) == 0 {
-				// Level <= 0 may overlaps each-other.
+				// Level <= 0 may overlap each other, so pick the newest
+				// visible record among them.
 				if level <= 0 {
-					if fseq >= zseq {
-						zfound = true
-						zseq = fseq
-						zkt = fkt
-						zval = fval
+					if fseq >= foundSeq {
+						found = true
+						foundSeq = fseq
+						foundKT = fkt
+						foundVal = fval
 					}
 				} else {
-					switch fkt {
-					case keyTypeVal:
-						value = fval
-						err = nil
-					case keyTypeDel:
-					default:
-						panic("leveldb: invalid internalKey type")
-					}
+					found = true
+					foundSeq = fseq
+					foundKT = fkt
+					foundVal = fval
 					return false
 				}
 			}
@@ -218,20 +220,28 @@ func (v *version) get(aux tFiles, ikey internalKey, ro *opt.ReadOptions, noValue
 
 		return true
 	}, func(level int) bool {
-		if zfound {
-			switch zkt {
-			case keyTypeVal:
-				value = zval
-				err = nil
-			case keyTypeDel:
-			default:
-				panic("leveldb: invalid internalKey type")
-			}
+		if found {
 			return false
 		}
 
 		return true
 	})
+
+	if found {
+		// A range deletion only shadows point records written at or before
+		// the deletion sequence. Newer writes in the same range stay visible.
+		if rangeDelSeq > foundSeq {
+			return nil, tcomp, ErrNotFound
+		}
+		switch foundKT {
+		case keyTypeVal:
+			value = foundVal
+			err = nil
+		case keyTypeDel:
+		default:
+			panic("leveldb: invalid internalKey type")
+		}
+	}
 
 	if tseek && tset.table.consumeSeek() <= 0 {
 		tcomp = atomic.CompareAndSwapPointer(&v.cSeek, nil, unsafe.Pointer(tset))
@@ -288,6 +298,9 @@ func (v *version) fillRecord(r *sessionRecord) {
 		for _, t := range tables {
 			r.addTableFile(level, t)
 		}
+	}
+	for _, d := range v.rangeDels {
+		r.addRangeDel(d.start, d.end, d.seq)
 	}
 }
 
@@ -403,14 +416,19 @@ func (v *version) needCompaction() bool {
 	return v.cScore >= 1 || atomic.LoadPointer(&v.cSeek) != nil
 }
 
+func (v *version) rangeDelSeq(key []byte, seq uint64) uint64 {
+	return v.rangeDels.maxSeq(v.s.icmp, key, seq)
+}
+
 type tablesScratch struct {
 	added   map[int64]atRecord
 	deleted map[int64]struct{}
 }
 
 type versionStaging struct {
-	base   *version
-	levels []tablesScratch
+	base      *version
+	levels    []tablesScratch
+	rangeDels rangeDels
 }
 
 func (p *versionStaging) getScratch(level int) *tablesScratch {
@@ -423,6 +441,8 @@ func (p *versionStaging) getScratch(level int) *tablesScratch {
 }
 
 func (p *versionStaging) commit(r *sessionRecord) {
+	p.rangeDels = append(p.rangeDels, r.rangeDels...)
+
 	// Deleted tables.
 	for _, r := range r.deletedTables {
 		scratch := p.getScratch(r.level)
@@ -458,6 +478,7 @@ func (p *versionStaging) finish(trivial bool) *version {
 		numLevel = len(p.base.levels)
 	}
 	nv.levels = make([]tFiles, numLevel)
+	nv.rangeDels = mergeRangeDels(p.base.rangeDels, p.rangeDels)
 	for level := 0; level < numLevel; level++ {
 		var baseTabels tFiles
 		if level < len(p.base.levels) {

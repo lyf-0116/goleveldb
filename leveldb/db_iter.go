@@ -72,11 +72,15 @@ func (db *DB) newIterator(auxm *memDB, auxt tFiles, seq uint64, slice *util.Rang
 		}
 	}
 	rawIter := db.newRawIterator(auxm, auxt, islice, ro)
+	v := db.s.version()
+	rangeDels := v.rangeDels
+	v.release()
 	iter := &dbIter{
 		db:              db,
 		icmp:            db.s.icmp,
 		iter:            rawIter,
 		seq:             seq,
+		rangeDels:       rangeDels,
 		strict:          opt.GetStrict(db.s.o.Options, ro, opt.StrictReader),
 		disableSampling: db.s.o.GetDisableSeeksCompaction() || db.s.o.GetIteratorSamplingRate() <= 0,
 		key:             make([]byte, 0),
@@ -110,6 +114,7 @@ type dbIter struct {
 	icmp            *iComparer
 	iter            iterator.Iterator
 	seq             uint64
+	rangeDels       rangeDels
 	strict          bool
 	disableSampling bool
 
@@ -206,17 +211,24 @@ func (i *dbIter) next() bool {
 		if ukey, seq, kt, kerr := parseInternalKey(i.iter.Key()); kerr == nil {
 			i.sampleSeek()
 			if seq <= i.seq {
-				switch kt {
-				case keyTypeDel:
-					// Skip deleted key.
+				rangeDelSeq := i.rangeDels.maxSeq(i.icmp, ukey, i.seq)
+				if rangeDelSeq > seq {
+					// The whole key is shadowed by a newer range deletion.
 					i.key = append(i.key[:0], ukey...)
 					i.dir = dirForward
-				case keyTypeVal:
-					if i.dir == dirSOI || i.icmp.uCompare(ukey, i.key) > 0 {
+				} else {
+					switch kt {
+					case keyTypeDel:
+						// Skip deleted key.
 						i.key = append(i.key[:0], ukey...)
-						i.value = append(i.value[:0], i.iter.Value()...)
 						i.dir = dirForward
-						return true
+					case keyTypeVal:
+						if i.dir == dirSOI || i.icmp.uCompare(ukey, i.key) > 0 {
+							i.key = append(i.key[:0], ukey...)
+							i.value = append(i.value[:0], i.iter.Value()...)
+							i.dir = dirForward
+							return true
+						}
 					}
 				}
 			}
@@ -257,10 +269,11 @@ func (i *dbIter) prev() bool {
 			if ukey, seq, kt, kerr := parseInternalKey(i.iter.Key()); kerr == nil {
 				i.sampleSeek()
 				if seq <= i.seq {
+					rangeDelSeq := i.rangeDels.maxSeq(i.icmp, ukey, i.seq)
 					if !del && i.icmp.uCompare(ukey, i.key) < 0 {
 						return true
 					}
-					del = (kt == keyTypeDel)
+					del = rangeDelSeq > seq || kt == keyTypeDel
 					if !del {
 						i.key = append(i.key[:0], ukey...)
 						i.value = append(i.value[:0], i.iter.Value()...)
